@@ -1,5 +1,5 @@
 # psychopomp
-Hermes Agent plugin: a weekly Book of your life plus sealed letters, carried by a dead man's switch. Entry for the Nous Hermes Agent Plugin Hackathon (due 2026-11-11 17:00 EST). Live: https://github.com/ponzgpt/psychopomp
+Hermes Agent plugin: a weekly Book of your life plus sealed letters, carried by a dead man's switch. Entry for the Nous Hermes Agent Plugin Hackathon (due 2026-11-11 17:00 EST). Live: https://github.com/javierponz/psychopomp
 
 ## Commands
 - Check (before every commit and push): `./scripts/check.sh`

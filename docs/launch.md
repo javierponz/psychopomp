@@ -7,7 +7,7 @@
 > Psychopomp gives your Hermes that job. Each week it helps you write a page of your life. If you go silent for good, it carries your words to those you love.
 >
 > @NousResearch
-> github.com/ponzgpt/psychopomp
+> github.com/javierponz/psychopomp
 
 ## Demo video (under 90 s, UI only, no people)
 

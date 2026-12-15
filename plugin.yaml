@@ -5,9 +5,9 @@ description: >-
   Seal letters for the people you love. If you ever go silent for good, Hermes checks in, asks your
   witness for a one-time code on any channel, and only then carries your Book and letters to them.
   Rehearse the whole passage in 20 seconds, on any surface.
-author: Javier Ponz (ponzgpt)
+author: Javier Ponz (javierponz)
 license: MIT
-homepage: https://github.com/ponzgpt/psychopomp
+homepage: https://github.com/javierponz/psychopomp
 tags: [journal, legacy, letters, dead-mans-switch, desktop, gateway]
 manifest_version: 2
 requires_hermes: ">=0.23.0"

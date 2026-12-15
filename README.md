@@ -56,11 +56,11 @@ The rehearsal works the same in any chat: `/psychopomp rehearse` posts one messa
 ## Install
 
 ```bash
-hermes plugins install ponzgpt/psychopomp
+hermes plugins install javierponz/psychopomp
 hermes plugins enable psychopomp
 ```
 
-Or, in Hermes Desktop: **Capabilities › Plugins › Install from Git › `https://github.com/ponzgpt/psychopomp`**. The agent half installs into your Hermes, and the page installs into Desktop.
+Or, in Hermes Desktop: **Capabilities › Plugins › Install from Git › `https://github.com/javierponz/psychopomp`**. The agent half installs into your Hermes, and the page installs into Desktop.
 
 If a gateway is already running, restart it once (`hermes gateway restart`) so your phone chats pick up `/psychopomp`. After `hermes plugins update psychopomp`, restart both the gateway and the Desktop backend: a running process keeps the tools it loaded.
 
