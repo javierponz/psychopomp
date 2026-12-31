@@ -15,9 +15,9 @@ description: >-
 maintainer: javierponz
 tier: community
 category: general
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=1.1.0"
 docs_url: https://github.com/javierponz/psychopomp
-version: "0.4.0"
+version: "0.5.0"
 image: https://raw.githubusercontent.com/javierponz/psychopomp/SHA/docs/screenshots/banner.png
 screenshots:
   - https://raw.githubusercontent.com/javierponz/psychopomp/SHA/docs/screenshots/page.png
@@ -27,7 +27,7 @@ screenshots:
   - https://raw.githubusercontent.com/javierponz/psychopomp/SHA/docs/screenshots/first-run.png
 platforms: [linux, macos]
 capabilities:
-  provides_tools: [psychopomp_status, psychopomp_draft_page, psychopomp_write_page, psychopomp_read_book, psychopomp_seal_letter]
-  provides_hooks: [pre_llm_call, pre_gateway_dispatch]
+  provides_tools: [psychopomp_draft_page, psychopomp_read_book, psychopomp_seal_letter, psychopomp_status, psychopomp_write_page]
+  provides_hooks: [pre_gateway_dispatch, pre_llm_call]
   provides_middleware: []
   requires_env: []

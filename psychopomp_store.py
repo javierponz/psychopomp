@@ -1,17 +1,21 @@
 """Psychopomp I/O: the state file, settings, and carrying messages out.
 
-Shared by the agent half (``__init__.py``) and the Desktop backend
-(``dashboard/plugin_api.py``), which may run in different processes, so every
-read-modify-write holds an exclusive file lock.
+One ``Store`` per profile, built from the SDK ``Services`` of whoever is calling: the agent half
+(``__init__.py``) or the Desktop backend (``dashboard/plugin_api.py``). They may run in different
+processes, so every read-modify-write holds an exclusive file lock.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
+import importlib.util
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +27,6 @@ except ImportError:  # loaded as a top-level module (Desktop backend, tests)
     import psychopomp_core as core
 
 log = logging.getLogger("psychopomp")
-PLUGIN_ID = "psychopomp"
 REHEARSAL_SECONDS_PER_DAY = 2.0
 
 SETTINGS = {  # key -> default; plugin.yaml config_schema shows the first two
@@ -31,40 +34,6 @@ SETTINGS = {  # key -> default; plugin.yaml config_schema shows the first two
     "silence_days": 30,
     "owner_channels": "",  # legacy (≤0.2): now set by sending /psychopomp here
 }
-
-
-def data_dir() -> Path:
-    try:
-        from plugins.plugin_storage import plugin_data_dir
-        path = Path(plugin_data_dir(PLUGIN_ID))
-    except Exception:  # running outside Hermes (tests, scripts)
-        path = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "plugin-data" / PLUGIN_ID
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-@contextlib.contextmanager
-def locked_state():
-    """Yield the state dict under an exclusive lock and save it on exit."""
-    d = data_dir()
-    with open(d / "state.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        path = d / "state.json"
-        try:
-            state = json.loads(path.read_text()) if path.exists() else core.new_state()
-        except ValueError:
-            log.error("psychopomp: state.json unreadable; keeping a copy and starting fresh")
-            path.rename(d / f"state.broken.{int(time.time())}.json")
-            state = core.new_state()
-        yield state
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=1))
-        os.replace(tmp, path)
-
-
-def read_state() -> dict:
-    with locked_state() as s:
-        return json.loads(json.dumps(s))
 
 
 def split_channels(text: str) -> list:
@@ -85,95 +54,6 @@ def apply_settings(state: dict, settings: dict) -> None:
         pass
 
 
-# --- carrying messages ------------------------------------------------------
-
-def send_to(target: str, text: str) -> None:
-    """One message to ``platform:ref`` through Hermes' own delivery."""
-    # Public route only: the `hermes send` CLI (same delivery as the gateway, no agent loop). The text goes
-    # over stdin, never argv, so it never shows up in `ps`.
-    # ponytail: one process per message; swap for a public in-process send API when Hermes ships one.
-    import importlib.util
-    import shutil
-    import subprocess
-    import sys
-    exe = shutil.which("hermes")
-    if exe:
-        cli = [exe]
-    elif importlib.util.find_spec("hermes_cli"):  # inside Hermes but its launcher isn't on PATH: run the same entry point
-        cli = [sys.executable, "-c", "import sys; from hermes_cli.main import main; sys.argv[0] = 'hermes'; sys.exit(main())"]
-    else:
-        raise RuntimeError("the hermes CLI is not on PATH")
-    run = subprocess.run([*cli, "send", "--to", target, "--json"], input=text, capture_output=True, text=True, timeout=120)
-    try:
-        result = json.loads(run.stdout or "{}")
-    except json.JSONDecodeError:
-        result = {"error": (run.stderr or run.stdout or "send failed").strip()[:200]}
-    if run.returncode != 0 or result.get("error") or result.get("success") is False:
-        raise RuntimeError(result.get("error") or "send failed")
-
-
-def book_path(state: dict) -> Path:
-    name = "".join(ch for ch in core._name(state).title() if ch.isalnum()) or "Hermes"
-    return data_dir() / f"The-Book-of-{name}.html"
-
-
-def send_book(targets: list, intro: str, state: dict) -> None:
-    """The Book as one HTML file (opens on any phone, prints well); plain text where files can't go."""
-    path = book_path(state)
-    path.write_text(core.render_book(state))
-    for t in targets:
-        try:
-            send_to(t, f"{intro}\n[[as_document]]\nMEDIA:{path}")
-        except Exception:
-            send_to(t, intro + "\n\n" + "\n\n".join(f"{p['title']}\n{p['text']}" for p in state["book"]["pages"]))
-
-
-def perform(actions: list) -> None:
-    """Carry out actions from the core. Failures are logged; letters retry on the next tick."""
-    for a in actions:
-        try:
-            if a["type"] == "send":
-                send_to(a["target"], a["text"])
-            elif a["type"] == "letter":
-                ok = False
-                for t in a["targets"]:
-                    try:
-                        send_to(t, a["text"])
-                        ok = True
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("psychopomp: letter to %s failed: %s", t, exc)
-                if not ok:  # the recipient's channel failed: the witness passes it on
-                    with locked_state() as s:
-                        fallback = [c for c in core.trusted_channels(s) if c not in a["targets"]]
-                    for t in fallback:
-                        try:
-                            send_to(t, f"I could not reach {a['to_name']} directly. Please pass this on.\n\n"
-                                       + a["text"])
-                            ok = True
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning("psychopomp: fallback to %s failed: %s", t, exc)
-                if ok:
-                    with locked_state() as s:
-                        core.mark_delivered(s, a["id"])
-            elif a["type"] == "book":
-                send_book(a["targets"], a["intro"], read_state())
-        except Exception as exc:  # noqa: BLE001 - a dead channel must not stop the others
-            where = a.get("target") or ", ".join(a.get("targets", []))
-            log.warning("psychopomp: could not carry to %s: %s", where, exc)
-            with locked_state() as s:
-                core._log(s, time.time(), f"Could not reach {where}: {exc}")
-    if actions:
-        notify_desktop()
-
-
-def notify_desktop() -> None:
-    try:
-        from hermes_cli.plugin_events import broadcast_plugin_event
-        broadcast_plugin_event(PLUGIN_ID, "state.changed", {})
-    except Exception:
-        pass
-
-
 def doctor(state: dict) -> list:
     """Plain-language problems that would stop Psychopomp from keeping watch."""
     issues = []
@@ -191,77 +71,204 @@ def doctor(state: dict) -> list:
     return issues
 
 
-# --- rehearsal runner ------------------------------------------------------------
-
-def start_rehearsal(seconds_per_day: float = REHEARSAL_SECONDS_PER_DAY, *, mirror: bool = False,
-                    on_step=None):
-    """Play the passage on a virtual clock in a background thread. Returns (message, thread or None).
-    ``on_step(card)`` gets the chat card after each day worth showing (the chat surfaces edit one message
-    with it); the Desktop page polls the state instead; ``mirror`` also sends each step to your channels."""
-    with locked_state() as s:
-        if (s.get("rehearsal") or {}).get("status") == "running":
-            return "A rehearsal is already running.", None
-        actions = core.rehearsal_start(s, time.time(), mirror=mirror)
-        card = core.rehearsal_card(s)
-    perform(actions)
-    if on_step:
-        on_step(card)
-
-    def run():  # quiet days fly by; days with something to say get time to be read
-        acts, quiet = actions, 0
-        while True:
-            time.sleep(seconds_per_day if acts else 0.15)
-            with locked_state() as s:
-                acts = core.rehearsal_step(s, time.time())
-                status, card = s["rehearsal"]["status"], core.rehearsal_card(s)
-            perform(acts)
-            notify_desktop()
-            quiet = 0 if acts else quiet + 1
-            if on_step and (acts or quiet % 8 == 0 or status != "running"):
-                try:
-                    on_step(card)
-                except Exception as exc:  # noqa: BLE001 - a failed edit must not stop the clock
-                    log.debug("psychopomp: rehearsal edit failed: %s", exc)
-            if status != "running":
-                return
-
-    thread = threading.Thread(target=run, name="psychopomp-rehearsal", daemon=True)
-    thread.start()
-    return "Rehearsal started.", thread
+def _write_private(path: Path, text: str) -> None:
+    """Replace ``path`` in one step, readable by its owner only: these are your letters."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
-def rehearse_now() -> str:
-    """The whole rehearsal at once, up to your witness's turn: for surfaces that can't show it live."""
-    with locked_state() as s:
-        core.rehearsal_start(s, time.time(), mirror=False)
-        while s["rehearsal"]["status"] == "running":
-            core.rehearsal_step(s, time.time())
-        card = core.rehearsal_card(s)
-    notify_desktop()
-    return card
+class Store:
+    def __init__(self, services) -> None:
+        # Paths are read once: a delivery that outlives a plugin reload must still record that it happened.
+        self.dir = Path(services.data_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir.chmod(0o700)
+        self._profile = services.cli_prefix.split()[1:]  # "hermes -p work" -> ["-p", "work"]
+        self._services = services
 
+    # --- state ------------------------------------------------------------------
 
-def stop_rehearsal() -> bool:
-    with locked_state() as s:
-        ok = core.rehearsal_stop(s, time.time())
-    notify_desktop()
-    return ok
+    @contextlib.contextmanager
+    def locked_state(self):
+        """Yield the state dict under an exclusive lock and save it on exit."""
+        with open(self.dir / "state.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = self.dir / "state.json"
+            try:
+                state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else core.new_state()
+            except ValueError:
+                log.error("psychopomp: state.json unreadable; keeping a copy and starting fresh")
+                path.rename(self.dir / f"state.broken.{int(time.time())}.json")
+                state = core.new_state()
+            yield state
+            _write_private(path, json.dumps(state, indent=1))
 
+    def read_state(self) -> dict:
+        with self.locked_state() as s:
+            return json.loads(json.dumps(s))
 
-def confirm_rehearsal(code: str) -> str:
-    with locked_state() as s:
-        reh = s.get("rehearsal") or {}
-        ok = reh.get("status") == "awaiting_code" and code.strip().upper() == (reh.get("sim") or {}).get("code")
-        actions = core.rehearsal_confirm(s, time.time()) if ok else []
-        card = core.rehearsal_card(s)
-    perform(actions)
-    notify_desktop()
-    return card if ok else "No rehearsal is waiting for that code."
+    def sync(self, state: dict) -> None:
+        apply_settings(state, {k: self._services.settings.get(k, default) for k, default in SETTINGS.items()})
 
+    def notify_desktop(self) -> None:
+        try:
+            self._services.events.emit("state.changed")
+        except Exception as exc:  # noqa: BLE001 - the page also polls
+            log.debug("psychopomp: page not notified: %s", exc)
 
-def set_owner_channel(channel: str) -> None:
-    with locked_state() as s:
-        s["owner"]["channels"] = [channel]
-        core.heartbeat(s)
-        core._log(s, time.time(), f"Hermes will reach you on {channel.split(':')[0].capitalize()}.")
-    notify_desktop()
+    # --- carrying messages --------------------------------------------------------
+
+    def send_to(self, target: str, text: str) -> None:
+        """One message to ``platform:ref`` through Hermes' own delivery, from this profile's own bot."""
+        # Public route only: the `hermes send` CLI (same delivery as the gateway, no agent loop). The text goes
+        # over stdin, never argv, so it never shows up in `ps`.
+        # ponytail: one process per message; swap for an SDK send service when Hermes ships one.
+        exe = shutil.which("hermes")
+        if exe:
+            cli = [exe]
+        elif importlib.util.find_spec("hermes_cli"):  # inside Hermes but its launcher isn't on PATH: run the same entry point
+            cli = [sys.executable, "-c", "import sys; from hermes_cli.main import main; sys.argv[0] = 'hermes'; sys.exit(main())"]
+        else:
+            raise RuntimeError("the hermes CLI is not on PATH")
+        run = subprocess.run([*cli, *self._profile, "send", "--to", target, "--json"],
+                             input=text, capture_output=True, text=True, timeout=120)
+        try:
+            result = json.loads(run.stdout or "{}")
+        except json.JSONDecodeError:
+            result = {"error": (run.stderr or run.stdout or "send failed").strip()[:200]}
+        if run.returncode != 0 or result.get("error") or result.get("success") is False:
+            raise RuntimeError(result.get("error") or "send failed")
+
+    def _send_any(self, targets: list, text: str) -> bool:
+        """Send to each target; True when at least one took it."""
+        ok = False
+        for t in targets:
+            try:
+                self.send_to(t, text)
+                ok = True
+            except Exception as exc:  # noqa: BLE001 - a dead channel must not stop the others
+                log.warning("psychopomp: could not carry to %s: %s", t, exc)
+        return ok
+
+    def send_book(self, targets: list, intro: str, state: dict) -> bool:
+        """The Book as one HTML file (opens on any phone, prints well); plain text where files can't go."""
+        name = "".join(ch for ch in core._name(state).title() if ch.isalnum()) or "Hermes"
+        path = self.dir / f"The-Book-of-{name}.html"
+        _write_private(path, core.render_book(state))
+        text = intro + "\n\n" + "\n\n".join(f"{p['title']}\n{p['text']}" for p in state["book"]["pages"])
+        sent = [self._send_any([t], f"{intro}\n[[as_document]]\nMEDIA:{path}") or self._send_any([t], text)
+                for t in targets]
+        return any(sent)
+
+    def _carry_letter(self, a: dict) -> bool:
+        if self._send_any(a["targets"], a["text"]):
+            return True
+        # the recipient's channel failed: the witness passes it on
+        fallback = [c for c in core.trusted_channels(self.read_state()) if c not in a["targets"]]
+        return self._send_any(fallback, f"I could not reach {a['to_name']} directly. Please pass this on.\n\n" + a["text"])
+
+    def perform(self, actions: list) -> None:
+        """Carry out actions from the core. What fails is logged; letters and the Book are tried again later."""
+        for a in actions:
+            try:
+                if a["type"] == "send":
+                    self.send_to(a["target"], a["text"])
+                elif a["type"] == "letter":
+                    if not self._carry_letter(a):
+                        raise RuntimeError("no channel took the letter; I will try again")
+                    with self.locked_state() as s:
+                        core.mark_delivered(s, a["id"])
+                elif a["type"] == "book":
+                    if not self.send_book(a["targets"], a["intro"], self.read_state()):
+                        raise RuntimeError("no channel took the Book; I will try again")
+                    with self.locked_state() as s:
+                        core.mark_book_delivered(s)
+            except Exception as exc:  # noqa: BLE001 - one failure must not stop the others
+                where = a.get("target") or ", ".join(a.get("targets", []))
+                log.warning("psychopomp: could not carry to %s: %s", where, exc)
+                with self.locked_state() as s:
+                    core._log(s, time.time(), f"Could not reach {where}: {exc}")
+        if actions:
+            self.notify_desktop()
+
+    def perform_soon(self, actions: list) -> None:
+        if actions:
+            threading.Thread(target=self.perform, args=(actions,), daemon=True).start()
+
+    # --- rehearsal runner -----------------------------------------------------------
+
+    def start_rehearsal(self, seconds_per_day: float = REHEARSAL_SECONDS_PER_DAY, *, mirror: bool = False,
+                        on_step=None):
+        """Play the passage on a virtual clock in a background thread. Returns (message, thread or None).
+        ``on_step(card, last)`` gets the chat card after each day worth showing (the chat surfaces edit one
+        message with it); the Desktop page polls the state instead; ``mirror`` also sends each step to your
+        channels."""
+        with self.locked_state() as s:
+            if (s.get("rehearsal") or {}).get("status") == "running":
+                return "A rehearsal is already running.", None
+            actions = core.rehearsal_start(s, time.time(), mirror=mirror)
+            card = core.rehearsal_card(s)
+        self.perform(actions)
+        if on_step:
+            on_step(card, False)
+
+        def play():  # quiet days fly by; days with something to say get time to be read
+            acts, quiet = actions, 0
+            while True:
+                time.sleep(seconds_per_day if acts else 0.15)
+                with self.locked_state() as s:
+                    acts = core.rehearsal_step(s, time.time())
+                    status, card = s["rehearsal"]["status"], core.rehearsal_card(s)
+                self.perform(acts)
+                self.notify_desktop()
+                quiet = 0 if acts else quiet + 1
+                last = status != "running"
+                if on_step and (acts or quiet % 8 == 0 or last):
+                    try:
+                        on_step(card, last)
+                    except Exception as exc:  # noqa: BLE001 - a failed edit must not stop the clock
+                        log.debug("psychopomp: rehearsal edit failed: %s", exc)
+                if last:
+                    return
+
+        # The copied context keeps the chat bound, so on_step may edit the message it posted there.
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(play,),
+                                  name="psychopomp-rehearsal", daemon=True)
+        thread.start()
+        return "Rehearsal started.", thread
+
+    def rehearse_now(self) -> str:
+        """The whole rehearsal at once, up to your witness's turn: for surfaces that can't show it live."""
+        with self.locked_state() as s:
+            core.rehearsal_start(s, time.time(), mirror=False)
+            while s["rehearsal"]["status"] == "running":
+                core.rehearsal_step(s, time.time())
+            card = core.rehearsal_card(s)
+        self.notify_desktop()
+        return card
+
+    def stop_rehearsal(self) -> bool:
+        with self.locked_state() as s:
+            ok = core.rehearsal_stop(s, time.time())
+        self.notify_desktop()
+        return ok
+
+    def confirm_rehearsal(self, code: str) -> str:
+        with self.locked_state() as s:
+            reh = s.get("rehearsal") or {}
+            ok = reh.get("status") == "awaiting_code" and code.strip().upper() == (reh.get("sim") or {}).get("code")
+            actions = core.rehearsal_confirm(s, time.time()) if ok else []
+            card = core.rehearsal_card(s)
+        self.perform(actions)
+        self.notify_desktop()
+        return card if ok else "No rehearsal is waiting for that code."
+
+    def set_owner_channel(self, channel: str) -> None:
+        with self.locked_state() as s:
+            s["owner"]["channels"] = [channel]
+            core.heartbeat(s)
+            core._log(s, time.time(), f"Hermes will reach you on {channel.split(':')[0].capitalize()}.")
+        self.notify_desktop()

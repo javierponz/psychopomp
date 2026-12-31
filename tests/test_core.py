@@ -186,6 +186,38 @@ class BookTest2(unittest.TestCase):
         self.assertIn(f"/psychopomp confirm {s['rehearsal']['sim']['code']}", card)
 
 
+class DeliveryTest(unittest.TestCase):
+    def carried(self):
+        s = armed()
+        t = run_to_code(s)
+        first, _ = core.inbound(s, "telegram:222", s["code"], now=t)
+        return s, t, first
+
+    def test_an_outage_of_a_week_does_not_lose_the_letters_or_the_book(self):
+        s, t, _ = self.carried()
+        for minute in range(0, 7 * 24 * 60):  # every send fails for a week
+            core.tick(s, t + minute * 60, real_clock=False)
+        later = [a for h in range(25) for a in core.tick(s, t + 7 * D + h * 3600, real_clock=False)]
+        self.assertEqual(len(kinds(later, "letter")), 2)
+        self.assertEqual(len(kinds(later, "book")), 1)
+
+    def test_a_letter_being_sent_is_not_sent_again_by_the_next_tick(self):
+        s, t, first = self.carried()
+        self.assertEqual(len(kinds(first, "letter")), 2)
+        self.assertEqual(core.tick(s, t + 30, real_clock=False), [])
+
+    def test_a_delivered_book_is_not_sent_again(self):
+        s, t, _ = self.carried()
+        core.mark_book_delivered(s, t)
+        later = [a for d in range(1, 60) for a in core.tick(s, t + d * D, real_clock=False)]
+        self.assertEqual(kinds(later, "book"), [])
+
+    def test_a_passage_completed_before_0_5_does_not_resend_the_book(self):
+        s = armed()
+        s["phase"] = "delivered"  # 0.4 kept no record of the Book
+        self.assertEqual(kinds(core.tick(s, 50 * D, real_clock=False), "book"), [])
+
+
 class GuessingTest(unittest.TestCase):
     def test_wrong_invite_guesses_retire_the_invitation_and_tell_the_owner(self):
         s = armed()

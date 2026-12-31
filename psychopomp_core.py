@@ -26,7 +26,8 @@ import uuid
 
 DAY = 86400.0
 DOWNTIME_GRACE = 3600.0  # real seconds without a tick = Hermes was down, not you silent
-MAX_ATTEMPTS = 20
+MAX_ATTEMPTS = 40  # with the waits below, about a month of trying
+RETRY_FIRST = 300.0  # wait after the first try; doubles up to a day (also keeps two threads off one letter)
 MAX_BAD_CODES = 5
 MAX_BAD_INVITES = 5  # wrong PSY-JOIN guesses before the invitation is retired
 MAX_CODE_ROTATIONS = 3  # code rotations before codes rest for a cooldown
@@ -277,13 +278,21 @@ def unseal(state: dict, letter_id: str, now: float | None = None) -> bool:
     return False
 
 
-def pending_letters(state: dict) -> list:
+def _try_now(item: dict, now: float) -> bool:
+    """Whether to carry ``item`` (a letter or the Book) now; if so, books the next try."""
+    tries = item.get("attempts", 0)
+    if item.get("delivered_at") or tries >= MAX_ATTEMPTS or now < item.get("next_try_at", 0):
+        return False
+    item.update(attempts=tries + 1, next_try_at=now + min(DAY, RETRY_FIRST * 2 ** tries))
+    return True
+
+
+def pending_letters(state: dict, now: float) -> list:
     """Carry actions for undelivered letters; the store marks success with ``mark_delivered``."""
     actions = []
     for l in state["letters"]:
-        if l["delivered_at"] or l.get("attempts", 0) >= MAX_ATTEMPTS:
+        if not _try_now(l, now):
             continue
-        l["attempts"] = l.get("attempts", 0) + 1
         sign = f"\n\n— Carried to you by Hermes, at the request of {_name(state)}."
         if l["to_target"]:
             targets = [l["to_target"]]
@@ -303,6 +312,25 @@ def mark_delivered(state: dict, letter_id: str, now: float | None = None) -> Non
         if l["id"] == letter_id and not l["delivered_at"]:
             l["delivered_at"] = now
             _log(state, now, f"Carried the letter for {l['to_name']}.")
+
+
+def pending_book(state: dict, now: float) -> list:
+    """The Book for your witness until it arrives. ``carry`` exists only once a passage was confirmed."""
+    carry, pages = state["book"].get("carry"), len(state["book"]["pages"])
+    if carry is None or not _try_now(carry, now):
+        return []
+    return [{"type": "book", "targets": trusted_channels(state), "pages": pages,
+             "intro": f"This is the Book of {_name(state)}: {_count(pages, 'page')} of their life, "
+                      "written with me week by week. They wanted you to have it, and to share it with family "
+                      "and friends. Open it whenever you're ready."}]
+
+
+def mark_book_delivered(state: dict, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    carry = state["book"].get("carry")
+    if carry and not carry.get("delivered_at"):
+        carry["delivered_at"] = now
+        _log(state, now, f"Carried the Book to {_trusted_name(state)}.")
 
 
 # --- the switch --------------------------------------------------------------
@@ -338,7 +366,7 @@ def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> l
 
     actions = _book_nudge(state, now)
     if state["phase"] == "delivered":
-        return actions + pending_letters(state)
+        return actions + pending_book(state, now) + pending_letters(state, now)
     if not state.get("armed"):
         return actions
     owner, phase = _name(state), state["phase"]
@@ -480,13 +508,11 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
 
 def deliver(state: dict, now: float, confirmed_by: str) -> list:
     state["phase"] = "delivered"
-    letters = pending_letters(state)
-    _log(state, now, f"Confirmed by {confirmed_by}. Carrying the Book and {len(letters)} letter(s).")
-    book = [{"type": "book", "targets": trusted_channels(state), "pages": len(state["book"]["pages"]),
-             "intro": f"This is the Book of {_name(state)}: {len(state['book']['pages'])} pages of their life, "
-                      "written with me week by week. They wanted you to have it, and to share it with family "
-                      "and friends. Open it whenever you're ready."}] if state["book"]["pages"] else []
-    return book + letters
+    if state["book"]["pages"]:
+        state["book"]["carry"] = {}
+    letters = pending_letters(state, now)
+    _log(state, now, f"Confirmed by {confirmed_by}. Carrying the Book and {_count(len(letters), 'letter')}.")
+    return pending_book(state, now) + letters
 
 
 def invite(state: dict, now: float | None = None, name: str = "") -> str:
@@ -510,7 +536,7 @@ def rehearsal_start(state: dict, now: float, mirror: bool = True) -> list:
     if not trusted_channels(sim):
         sim["trusted"]["channels"] = ["trusted:not-invited-yet"]
     for l in sim["letters"]:
-        l["delivered_at"] = None
+        l.update(delivered_at=None, attempts=0, next_try_at=0)
     state["rehearsal"] = {"sim": sim, "day": 0, "status": "running", "started_at": now, "events": [],
                           "mirror": bool(mirror and state["owner"]["channels"])}
     _log(state, now, "Rehearsal started.")
@@ -623,20 +649,13 @@ def rehearsal_card(state: dict) -> str:
     return "\n".join(lines)
 
 
-def ritual_prompt(kind: str, name: str, *, skill: bool = True) -> str:
+def ritual_prompt(kind: str, name: str) -> str:
     """Context added to the owner's turn when a page is due. Hermes does the look-back in that turn."""
     who = name or "the user"
     what = f"{who}'s year in review" if kind == "year" else f"a new page of {who}'s Book ({week_label(time.time())})"
-    if skill:
-        return (f"[Psychopomp] It is time for {what}. At a natural moment in this conversation (not mid-task), "
-                "offer to look back together. If they agree, load the skill psychopomp:weekly-page and follow it. "
-                "If they decline, let it go until next week.")
-    return (f"[Psychopomp] It is time for {what}. At a natural moment (not mid-task), offer to look back at the "
-            "week together. If they agree, use session_search over the last 7 days, your memory and "
-            "psychopomp_read_book, and draft a short page in their voice: what they did, what moved them, who they "
-            "loved, what they are grateful for, one line for the people who love them, one intention. Warm, "
-            "vitalist, never gloomy. Propose it with psychopomp_draft_page; it joins the Book only when they "
-            "approve. If they decline, let it go until next week.")
+    return (f"[Psychopomp] It is time for {what}. At a natural moment in this conversation (not mid-task), "
+            "offer to look back together. If they agree, load the skill psychopomp:weekly-page and follow it. "
+            "If they decline, let it go until next week.")
 
 
 def public_view(state: dict, now: float | None = None) -> dict:

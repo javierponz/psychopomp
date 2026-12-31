@@ -6,6 +6,9 @@ Hermes Agent plugin: a weekly Book of your life plus sealed letters, carried by 
 - Dev: `ln -s "$PWD" ~/.hermes/plugins/psychopomp && hermes plugins enable psychopomp`
 - Deploy: push to main, then bump `sha` in the catalog entry PR (`docs/catalog-entry.yaml` → NousResearch/hermes-agent `plugin-catalog/psychopomp.yaml`)
 
+## Stack
+Python plugin SDK (`hermes_sdk`, Hermes >=1.1.0): no `register(ctx)`, no Hermes internals. After changing tools or hooks run `hermes plugins manifest .`. Nous catalog CI rejects non-SDK plugins from 2027-01-31.
+
 ## Non-negotiables
 1. Letters never leave without the witness's code; keep that invariant tested in `tests/test_core.py`.
 2. Sealed letter bodies never appear in any view, tool result or log.
