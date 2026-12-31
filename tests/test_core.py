@@ -229,7 +229,7 @@ class GuessingTest(unittest.TestCase):
         self.assertIsNone(s["invite_code"])
         self.assertTrue(any(a["target"] == "telegram:111" for a in out))  # the owner hears of it
         core.inbound(s, "telegram:999", real)  # the real code is dead too
-        self.assertNotIn("telegram:999", s["joined_trusted"])
+        self.assertNotIn("telegram:999", s["trusted"]["channels"])
 
     def test_code_guessing_is_capped_across_rotations(self):
         s = armed()

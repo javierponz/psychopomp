@@ -9,7 +9,6 @@ rehearsal plays the whole passage on a virtual clock, on any surface.
 from __future__ import annotations
 
 import fcntl
-import json
 import logging
 import threading
 import time
@@ -56,11 +55,9 @@ def _is_you(ctx: HookContext, event: TurnInput, state: dict) -> bool:
 def on_turn(ctx: HookContext, event: TurnInput) -> AddContext | None:
     try:
         store, now = Store(ctx.services), time.time()
-        with store.locked_state() as s:
+        with store.change() as s:
             if not _is_you(ctx, event, s):
                 return None
-            store.sync(s)
-            was = s["phase"]
             actions = core.heartbeat(s, now)
             due = core.page_due(s, now)
             offered = s["book"].get("offered_at") or 0
@@ -69,8 +66,6 @@ def on_turn(ctx: HookContext, event: TurnInput) -> AddContext | None:
                 s["book"]["offered_at"] = now
                 ritual = core.ritual_prompt(due, s["owner"]["name"])
         store.perform_soon(actions)
-        if was != "watching":
-            store.notify_desktop()
         return AddContext(ritual) if ritual else None
     except Exception as exc:  # noqa: BLE001 - never block a turn
         log.warning("psychopomp heartbeat failed: %s", exc)
@@ -85,7 +80,7 @@ def on_gateway_message(ctx: HookContext, event: Inbound) -> Skip | None:
         src = event.source_view
         platform = str(src.get("platform") or "").lower()
         store = Store(ctx.services)
-        with store.locked_state() as s:
+        with store.change() as s:
             actions, handled = core.inbound(s, f"{platform}:{src.get('user_id')}", event.text,
                                             reply_to=f"{platform}:{src.get('chat_id')}")
         store.perform_soon(actions)  # replies go out through Hermes' delivery
@@ -110,8 +105,7 @@ def _ticker(store: Store, stop: threading.Event) -> None:
                     except OSError:
                         stop.wait(TICK_SECONDS)
                         continue
-                with store.locked_state() as s:
-                    store.sync(s)
+                with store.change() as s:
                     actions = core.tick(s)
                 store.perform(actions)
             except Exception as exc:  # noqa: BLE001
@@ -171,11 +165,10 @@ def _rehearse_in_chat(ctx: CommandContext, store: Store) -> str:
                 args_hint="[status|here|invite <name>|rehearse|watch|doctor]")
 def run(ctx: CommandContext, raw: str) -> str:
     store = Store(ctx.services)
-    parts = (raw or "").strip().split()
-    verb = parts[0].lower() if parts else "status"
-    rest = " ".join(parts[1:])
-    with store.locked_state() as s:
-        store.sync(s)
+    verb, _, rest = (raw.strip() or "status").partition(" ")
+    verb, rest = verb.lower(), rest.strip()
+    if verb == "status":
+        return _fmt(core.public_view(store.read()))
     if verb == "rehearse":
         return _rehearse_in_chat(ctx, store)
     if verb == "confirm":
@@ -189,7 +182,7 @@ def run(ctx: CommandContext, raw: str) -> str:
         return (f"Got it. I'll reach you here on {chat.split(':')[0].capitalize()}: your weekly page, and "
                 "check-ins if you ever go quiet.")
     if verb == "test":
-        chans = store.read_state()["owner"]["channels"]
+        chans = store.read()["owner"]["channels"]
         out = []
         for c in chans:
             try:
@@ -198,33 +191,23 @@ def run(ctx: CommandContext, raw: str) -> str:
             except Exception as exc:  # noqa: BLE001
                 out.append(f"✗ {c.split(':')[0].capitalize()}: {exc}")
         return "Test message: " + (", ".join(out) or "nowhere yet. Send /psychopomp here from your phone.")
-    with store.locked_state() as s:
-        if verb in ("watch", "arm"):
-            s["armed"] = True
-            core.heartbeat(s)
-            core._log(s, time.time(), "Hermes is keeping watch.")
-        elif verb in ("rest", "disarm"):
-            s["armed"] = False
-            core._log(s, time.time(), "Hermes is resting.")
-        elif verb == "reset":
-            core.heartbeat(s)
-            s["phase"] = "watching"
-        elif verb == "invite":
-            code = core.invite(s, name=rest)
-        view = core.public_view(s)
-        snapshot = json.loads(json.dumps(s))
-    store.notify_desktop()
+    if verb in ("watch", "rest"):
+        with store.change() as s:
+            actions = core.set_watch(s, verb == "watch")
+            view = core.public_view(s)
+        store.perform_soon(actions)
+        return _fmt(view)
     if verb == "invite":
+        with store.change() as s:
+            code = core.invite(s, name=rest)
         return ("Forward this to your witness:\n\n"
                 f"“I'd like you to be my witness in Psychopomp: if I ever go silent for a long time, my Hermes "
                 f"will ask you to confirm before it passes on what I've left for the people I love. To accept, "
                 f"send this to my Hermes (the same bot I use): {code}”")
     if verb == "doctor":
-        issues = doctor(snapshot)
+        issues = doctor(store.read())
         return "All good. Hermes is keeping watch." if not issues else "Psychopomp doctor:\n- " + "\n- ".join(issues)
-    if verb not in ("status", "watch", "arm", "rest", "disarm", "reset"):
-        return USAGE
-    return _fmt(view)
+    return USAGE
 
 
 # --- tools for the agent ---------------------------------------------------------
@@ -253,8 +236,7 @@ Kind = Literal["week", "year"]
 def psychopomp_status(ctx: ToolCall) -> dict:
     """Psychopomp status: whether Hermes is keeping watch, the silence so far, the witness, Book pages, and the
     envelopes of sealed letters (never their words)."""
-    with Store(ctx.services).locked_state() as s:
-        out = core.public_view(s)
+    out = core.public_view(Store(ctx.services).read())
     out["book"]["pages"] = [{"title": p["title"], "kind": p["kind"], "written_at": p["written_at"]}
                             for p in out["book"]["pages"]]
     return out
@@ -273,11 +255,10 @@ def psychopomp_draft_page(
     name): how to look back at the week and write the page."""
     store = Store(ctx.services)
     try:
-        with store.locked_state() as s:
+        with store.change() as s:
             d = core.draft_page(s, title, text, kind)
     except ValueError as exc:
         return ToolError(str(exc))
-    store.notify_desktop()
     return {"draft_id": d["id"], "week": core.week_label(d["drafted_at"]),
             **_show_draft(d, (ctx.session.surface or "").lower())}
 
@@ -294,18 +275,17 @@ def psychopomp_write_page(
     proposed draft (preferred), or title and text."""
     store = Store(ctx.services)
     try:
-        with store.locked_state() as s:
+        with store.change() as s:
             page = core.approve_draft(s, draft_id) if draft_id else core.write_page(s, title or "", text or "", kind)
     except ValueError as exc:
         return ToolError(str(exc))
-    store.notify_desktop()
     return {**page, "week": core.week_label(page["written_at"]), "note": "Added to the Book."}
 
 
 @plugin.tool(emoji="☤")
 def psychopomp_read_book(ctx: ToolCall, last: Annotated[int, Field(ge=1)] = 8) -> dict:
     """Read the user's most recent Book pages, for continuity in the weekly page or the yearly review."""
-    return {"pages": Store(ctx.services).read_state()["book"]["pages"][-last:]}
+    return {"pages": Store(ctx.services).read()["book"]["pages"][-last:]}
 
 
 @plugin.tool(emoji="☤")
@@ -322,9 +302,8 @@ def psychopomp_seal_letter(
     are never shown again."""
     store = Store(ctx.services)
     try:
-        with store.locked_state() as s:
+        with store.change() as s:
             sealed = core.seal_letter(s, to_name, body, subject or "", to_target or "")
     except ValueError as exc:
         return ToolError(str(exc))
-    store.notify_desktop()
     return {"sealed": sealed, "note": "Sealed. Its words are now hidden, even from Hermes."}

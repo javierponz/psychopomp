@@ -134,25 +134,61 @@ class PluginTest(unittest.TestCase):
 
     def test_only_you_can_read_the_files(self):
         host = self.host()
-        host.call_tool("psychopomp_status")
+        host.run_command("psychopomp", "watch")
         self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.file.parent.stat().st_mode), 0o700)
 
 
+    def test_looking_does_not_write_and_changing_refreshes_the_page(self):
+        host = self.host()
+        before = self.file.read_text()
+        host.run_command("psychopomp", "status")
+        host.call_tool("psychopomp_status")
+        self.assertEqual((self.file.read_text(), self.fakes.events.emitted), (before, []))
+        host.run_command("psychopomp", "watch")
+        self.assertEqual(self.fakes.events.emitted, [("state.changed", {})])
+
+    def test_a_witness_who_joined_before_0_5_is_kept(self):
+        host = self.host(joined_trusted=["whatsapp:9", "Telegram:222"])
+        self.assertEqual(host.call_tool("psychopomp_status")["trusted"]["channels"], ["telegram:222", "whatsapp:9"])
+
+    def test_watch_calls_off_a_request_and_starts_again_after_a_passage(self):
+        host = self.host(phase="awaiting_trusted", code="PSY-123456")
+        host.run_command("psychopomp", "watch")
+        self.assertEqual(self.sent[0][0], "telegram:222")  # your witness hears that all is well
+        host = self.host(phase="delivered")
+        host.run_command("psychopomp", "watch")
+        self.assertEqual((self.state()["phase"], self.state()["armed"]), ("watching", True))
+
+
 class DeliveryTest(unittest.TestCase):
+    def test_a_delivery_that_outlives_a_reload_is_still_recorded(self):
+        module = load("psychopomp_plugin")
+        with FakeServices(settings={"silence_days": 60}) as fakes:
+            services = fakes.to_services()
+            fakes.data_dir.mkdir()
+            store = module.Store(services)
+            with store.change() as s:
+                sealed = core.seal_letter(s, "Mar", "Te quiero.")
+            with mock.patch.object(fakes, "_disposed", True):
+                with store.change() as s:
+                    core.mark_delivered(s, sealed["id"])
+            s = store.read()
+            self.assertEqual((bool(s["letters"][0]["delivered_at"]), s["silence_days"]), (True, 60))
+
     def test_a_failed_send_leaves_the_letter_and_the_book_waiting(self):
         cli = FakeCli("#!/bin/sh\ncat >/dev/null\necho '{\"error\": \"down\"}'\nexit 1\n")
         self.addCleanup(cli.close)
         module = load("psychopomp_plugin")
         with FakeServices() as fakes:
             store = module.Store(fakes.to_services())
-            with store.locked_state() as s:
+            with store.change() as s:
                 s["trusted"]["channels"] = ["telegram:222"]
                 core.seal_letter(s, "Mar", "Te quiero.", to_target="telegram:333")
                 core.write_page(s, "A week", "x")
                 actions = core.deliver(s, time.time(), "Leo")
             store.perform(actions)
-            s = store.read_state()
+            s = store.read()
             self.assertIsNone(s["letters"][0]["delivered_at"])
             self.assertNotIn("delivered_at", s["book"]["carry"])
             self.assertNotIn("Te quiero.", json.dumps(s["log"]))

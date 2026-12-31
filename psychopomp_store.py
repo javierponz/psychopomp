@@ -29,15 +29,10 @@ except ImportError:  # loaded as a top-level module (Desktop backend, tests)
 log = logging.getLogger("psychopomp")
 REHEARSAL_SECONDS_PER_DAY = 2.0
 
-SETTINGS = {  # key -> default; plugin.yaml config_schema shows the first two
+SETTINGS = {  # key -> default; plugin.yaml config_schema
     "owner_name": "",
     "silence_days": 30,
-    "owner_channels": "",  # legacy (≤0.2): now set by sending /psychopomp here
 }
-
-
-def split_channels(text: str) -> list:
-    return [c.strip() for c in (text or "").replace("\n", ",").split(",") if ":" in c]
 
 
 def apply_settings(state: dict, settings: dict) -> None:
@@ -45,9 +40,6 @@ def apply_settings(state: dict, settings: dict) -> None:
     from /psychopomp here and your witness from the invitation, so both live in the state."""
     if str(settings.get("owner_name") or "").strip():
         state["owner"]["name"] = str(settings["owner_name"]).strip()
-    for c in split_channels(settings.get("owner_channels") or ""):
-        if not core._in(c, state["owner"]["channels"]):
-            state["owner"]["channels"].append(c)
     try:
         state["silence_days"] = max(1, int(settings.get("silence_days") or 30))
     except (TypeError, ValueError):
@@ -92,32 +84,49 @@ class Store:
     # --- state ------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def locked_state(self):
-        """Yield the state dict under an exclusive lock and save it on exit."""
+    def _lock(self):
         with open(self.dir / "state.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            path = self.dir / "state.json"
-            try:
-                state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else core.new_state()
-            except ValueError:
-                log.error("psychopomp: state.json unreadable; keeping a copy and starting fresh")
-                path.rename(self.dir / f"state.broken.{int(time.time())}.json")
-                state = core.new_state()
+            yield
+
+    def _load(self) -> dict:
+        path = self.dir / "state.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else core.new_state()
+        except ValueError:
+            log.error("psychopomp: state.json unreadable; keeping a copy and starting fresh")
+            path.rename(self.dir / f"state.broken.{int(time.time())}.json")
+            state = core.new_state()
+        for c in state.pop("joined_trusted", []):  # up to 0.4 a witness who joined was kept apart
+            if not core._in(c, state["trusted"]["channels"]):
+                state["trusted"]["channels"].append(c)
+        try:
+            settings = {k: self._services.settings.get(k, default) for k, default in SETTINGS.items()}
+        except Exception as exc:  # noqa: BLE001 - the plugin was reloaded under us: keep the last settings
+            log.debug("psychopomp: settings unavailable: %s", exc)
+        else:
+            apply_settings(state, settings)
+        return state
+
+    def read(self) -> dict:
+        with self._lock():
+            return self._load()
+
+    @contextlib.contextmanager
+    def change(self):
+        """Yield the state under an exclusive lock. If it changed, save it and refresh the Desktop page."""
+        with self._lock():
+            state = self._load()
+            before = json.dumps(state, indent=1)
             yield state
-            _write_private(path, json.dumps(state, indent=1))
-
-    def read_state(self) -> dict:
-        with self.locked_state() as s:
-            return json.loads(json.dumps(s))
-
-    def sync(self, state: dict) -> None:
-        apply_settings(state, {k: self._services.settings.get(k, default) for k, default in SETTINGS.items()})
-
-    def notify_desktop(self) -> None:
+            after = json.dumps(state, indent=1)
+            if after == before:
+                return
+            _write_private(self.dir / "state.json", after)
         try:
             self._services.events.emit("state.changed")
         except Exception as exc:  # noqa: BLE001 - the page also polls
-            log.debug("psychopomp: page not notified: %s", exc)
+            log.debug("psychopomp: page not refreshed: %s", exc)
 
     # --- carrying messages --------------------------------------------------------
 
@@ -167,7 +176,7 @@ class Store:
         if self._send_any(a["targets"], a["text"]):
             return True
         # the recipient's channel failed: the witness passes it on
-        fallback = [c for c in core.trusted_channels(self.read_state()) if c not in a["targets"]]
+        fallback = [c for c in core.trusted_channels(self.read()) if c not in a["targets"]]
         return self._send_any(fallback, f"I could not reach {a['to_name']} directly. Please pass this on.\n\n" + a["text"])
 
     def perform(self, actions: list) -> None:
@@ -179,20 +188,18 @@ class Store:
                 elif a["type"] == "letter":
                     if not self._carry_letter(a):
                         raise RuntimeError("no channel took the letter; I will try again")
-                    with self.locked_state() as s:
+                    with self.change() as s:
                         core.mark_delivered(s, a["id"])
                 elif a["type"] == "book":
-                    if not self.send_book(a["targets"], a["intro"], self.read_state()):
+                    if not self.send_book(a["targets"], a["intro"], self.read()):
                         raise RuntimeError("no channel took the Book; I will try again")
-                    with self.locked_state() as s:
+                    with self.change() as s:
                         core.mark_book_delivered(s)
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the others
                 where = a.get("target") or ", ".join(a.get("targets", []))
                 log.warning("psychopomp: could not carry to %s: %s", where, exc)
-                with self.locked_state() as s:
+                with self.change() as s:
                     core._log(s, time.time(), f"Could not reach {where}: {exc}")
-        if actions:
-            self.notify_desktop()
 
     def perform_soon(self, actions: list) -> None:
         if actions:
@@ -206,7 +213,7 @@ class Store:
         ``on_step(card, last)`` gets the chat card after each day worth showing (the chat surfaces edit one
         message with it); the Desktop page polls the state instead; ``mirror`` also sends each step to your
         channels."""
-        with self.locked_state() as s:
+        with self.change() as s:
             if (s.get("rehearsal") or {}).get("status") == "running":
                 return "A rehearsal is already running.", None
             actions = core.rehearsal_start(s, time.time(), mirror=mirror)
@@ -219,11 +226,10 @@ class Store:
             acts, quiet = actions, 0
             while True:
                 time.sleep(seconds_per_day if acts else 0.15)
-                with self.locked_state() as s:
+                with self.change() as s:
                     acts = core.rehearsal_step(s, time.time())
                     status, card = s["rehearsal"]["status"], core.rehearsal_card(s)
                 self.perform(acts)
-                self.notify_desktop()
                 quiet = 0 if acts else quiet + 1
                 last = status != "running"
                 if on_step and (acts or quiet % 8 == 0 or last):
@@ -242,33 +248,30 @@ class Store:
 
     def rehearse_now(self) -> str:
         """The whole rehearsal at once, up to your witness's turn: for surfaces that can't show it live."""
-        with self.locked_state() as s:
+        with self.change() as s:
             core.rehearsal_start(s, time.time(), mirror=False)
             while s["rehearsal"]["status"] == "running":
                 core.rehearsal_step(s, time.time())
             card = core.rehearsal_card(s)
-        self.notify_desktop()
         return card
 
     def stop_rehearsal(self) -> bool:
-        with self.locked_state() as s:
+        with self.change() as s:
             ok = core.rehearsal_stop(s, time.time())
-        self.notify_desktop()
         return ok
 
     def confirm_rehearsal(self, code: str) -> str:
-        with self.locked_state() as s:
+        with self.change() as s:
             reh = s.get("rehearsal") or {}
             ok = reh.get("status") == "awaiting_code" and code.strip().upper() == (reh.get("sim") or {}).get("code")
             actions = core.rehearsal_confirm(s, time.time()) if ok else []
             card = core.rehearsal_card(s)
         self.perform(actions)
-        self.notify_desktop()
         return card if ok else "No rehearsal is waiting for that code."
 
     def set_owner_channel(self, channel: str) -> None:
-        with self.locked_state() as s:
+        with self.change() as s:
             s["owner"]["channels"] = [channel]
-            core.heartbeat(s)
+            actions = core.heartbeat(s)
             core._log(s, time.time(), f"Hermes will reach you on {channel.split(':')[0].capitalize()}.")
-        self.notify_desktop()
+        self.perform_soon(actions)

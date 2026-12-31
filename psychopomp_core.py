@@ -41,7 +41,6 @@ DEFAULTS = {
     "checkin_every_days": 3,
     "checkins": 3,
     "review_every_days": 7,
-    "day_seconds": DAY,  # time dilation for demos; rehearsal uses its own virtual clock
 }
 
 
@@ -52,7 +51,6 @@ def new_state(now: float | None = None) -> dict:
         "armed": False,
         "owner": {"name": "", "channels": []},
         "trusted": {"name": "", "channels": []},
-        "joined_trusted": [],
         "invite_code": None,
         "bad_invites": 0,
         "last_seen": now,
@@ -75,8 +73,8 @@ def new_state(now: float | None = None) -> dict:
 
 # --- helpers -----------------------------------------------------------------
 
-def _days(state: dict, seconds: float) -> float:
-    return seconds / float(state.get("day_seconds") or DAY)
+def _days(seconds: float) -> float:
+    return seconds / DAY
 
 
 def _log(state: dict, now: float, text: str) -> None:
@@ -93,12 +91,7 @@ def _in(channel: str, channels: list) -> bool:
 
 
 def trusted_channels(state: dict) -> list:
-    seen, out = set(), []
-    for c in state["trusted"]["channels"] + state.get("joined_trusted", []):
-        if norm_channel(c) not in seen:
-            seen.add(norm_channel(c))
-            out.append(c)
-    return out
+    return state["trusted"]["channels"]
 
 
 def _send(channels: list, text: str) -> list:
@@ -175,12 +168,12 @@ def page_due(state: dict, now: float) -> str | None:
     book = state["book"]
     every = state["review_every_days"]
     last = book["last_page_at"]
-    if last is not None and _days(state, now - last) < every:
+    if last is not None and _days(now - last) < every:
         return None
     weekly = sum(1 for p in book["pages"] if p["kind"] == "week"
                  and (book["last_year_at"] is None or p["written_at"] > book["last_year_at"]))
     since_year = book["last_year_at"] or (book["pages"][0]["written_at"] if book["pages"] else now)
-    if weekly >= 4 and _days(state, now - since_year) >= 365:
+    if weekly >= 4 and _days(now - since_year) >= 365:
         return "year"
     return "week"
 
@@ -352,6 +345,19 @@ def heartbeat(state: dict, now: float | None = None) -> list:
     return actions
 
 
+def set_watch(state: dict, on: bool, now: float | None = None) -> list:
+    """Start keeping watch (again, if a passage was completed) or rest."""
+    now = time.time() if now is None else now
+    state["armed"] = on
+    actions = []
+    if on:
+        if state["phase"] == "delivered":
+            state["phase"] = "watching"
+        actions = heartbeat(state, now)
+    _log(state, now, "Hermes is keeping watch." if on else "Hermes is resting.")
+    return actions
+
+
 def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> list:
     """Advance everything. Safe to call often and after long gaps: each step needs its own interval."""
     now = time.time() if now is None else now
@@ -369,16 +375,16 @@ def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> l
         return actions + pending_book(state, now) + pending_letters(state, now)
     if not state.get("armed"):
         return actions
-    owner, phase = _name(state), state["phase"]
+    phase = state["phase"]
 
     if phase == "watching":
-        if _days(state, now - state["last_seen"]) >= state["silence_days"]:
+        if _days(now - state["last_seen"]) >= state["silence_days"]:
             state.update(phase="checking_in", checkins_sent=0)
             actions += _checkin(state, now)
         return actions
 
     if phase == "checking_in":
-        if _days(state, now - state["last_checkin_at"]) < state["checkin_every_days"]:
+        if _days(now - state["last_checkin_at"]) < state["checkin_every_days"]:
             return actions
         if state["checkins_sent"] < state["checkins"]:
             return actions + _checkin(state, now)
@@ -388,7 +394,7 @@ def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> l
 
     if phase == "awaiting_trusted":  # gentle reminders; never delivery without the code
         if (state["trusted_reminders"] < TRUSTED_REMINDERS
-                and _days(state, now - state["trusted_asked_at"]) >= state["checkin_every_days"]):
+                and _days(now - state["trusted_asked_at"]) >= state["checkin_every_days"]):
             state["trusted_reminders"] += 1
             state["trusted_asked_at"] = now
             return actions + _send(trusted_channels(state), "A gentle reminder. " + _ask_trusted(state))
@@ -430,7 +436,7 @@ def _book_nudge(state: dict, now: float) -> list:
         return []
     due = page_due(state, now)
     nudged = state["book"].get("nudged_at")
-    if not due or (nudged and _days(state, now - nudged) < state["review_every_days"]):
+    if not due or (nudged and _days(now - nudged) < state["review_every_days"]):
         return []
     state["book"]["nudged_at"] = now
     text = ("Your year is complete. Shall we write its review together? Tell me when you have a quiet moment."
@@ -451,8 +457,8 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
     join = JOIN_RE.search(text)
     if join:
         if state.get("invite_code") and f"PSY-JOIN-{join.group(1)}" == state["invite_code"]:
-            if not _in(reply_to, state["joined_trusted"]):
-                state["joined_trusted"].append(reply_to)
+            if not _in(reply_to, trusted_channels(state)):
+                state["trusted"]["channels"].append(reply_to)
             state["invite_code"] = None
             _log(state, now, f"{_trusted_name(state)} accepted the invitation ({reply_to.split(':')[0]}).")
             return _send([reply_to], f"Thank you. {_name(state)} has chosen you as their witness. I will only "
@@ -492,7 +498,7 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
             rotations = state.get("code_rotations", 0) + 1
             state.update(code=_code(), bad_codes=0, code_rotations=rotations)
             if rotations >= MAX_CODE_ROTATIONS:
-                state.update(code_rotations=0, codes_locked_until=now + CODE_COOLDOWN_DAYS * float(state.get("day_seconds") or DAY))
+                state.update(code_rotations=0, codes_locked_until=now + CODE_COOLDOWN_DAYS * DAY)
                 _log(state, now, "Too many wrong codes; codes rest for a day.")
                 actions += _send(trusted_channels(state), "Someone keeps trying wrong codes, so I've stopped accepting "
                                  f"codes for a day. After that, your new code is {state['code']}.")
@@ -530,7 +536,7 @@ def rehearsal_start(state: dict, now: float, mirror: bool = True) -> list:
     the chain plays anyway; with ``mirror`` each step is also sent to the owner's own channels."""
     sim = copy.deepcopy({k: v for k, v in state.items() if k not in ("rehearsal", "log")})
     sim.update(armed=True, phase="watching", last_seen=now, last_tick=None, checkins_sent=0, code=None,
-               day_seconds=DAY, rehearsal_copy=True, log=[])
+               rehearsal_copy=True, log=[])  # rehearsal_copy: no weekly-page nudges in it
     if not sim["owner"]["channels"]:
         sim["owner"]["channels"] = ["you:here"]
     if not trusted_channels(sim):
@@ -661,7 +667,7 @@ def ritual_prompt(kind: str, name: str) -> str:
 def public_view(state: dict, now: float | None = None) -> dict:
     """For the Desktop page and the status tool: no letter bodies, no codes."""
     now = time.time() if now is None else now
-    silent = _days(state, now - state["last_seen"])
+    silent = _days(now - state["last_seen"])
     reh = state.get("rehearsal")
     return {
         "armed": state.get("armed", False),
@@ -673,7 +679,6 @@ def public_view(state: dict, now: float | None = None) -> dict:
         "checkin_every_days": state["checkin_every_days"],
         "checkins": state["checkins"],
         "checkins_sent": state["checkins_sent"],
-        "day_seconds": state["day_seconds"],
         "silent_days": round(silent, 2),
         "letters": [envelope(l) for l in state["letters"]],
         "book": {"pages": state["book"]["pages"], "due": page_due(state, now),
