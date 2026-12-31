@@ -1,5 +1,5 @@
 name: psychopomp
-version: "0.4.0"
+version: "0.5.0"
 description: >-
   Every week, Hermes helps you write a page of your life: your Book (once a year, a year in review).
   Seal letters for the people you love. If you ever go silent for good, Hermes checks in, asks your
@@ -10,9 +10,16 @@ license: MIT
 homepage: https://github.com/javierponz/psychopomp
 tags: [journal, legacy, letters, dead-mans-switch, desktop, gateway]
 manifest_version: 2
-requires_hermes: ">=0.23.0"
-provides_tools: [psychopomp_status, psychopomp_draft_page, psychopomp_write_page, psychopomp_read_book, psychopomp_seal_letter]
-provides_hooks: [pre_llm_call, pre_gateway_dispatch]
+requires_hermes: ">=1.1.0"
+provides_tools:
+  - psychopomp_draft_page
+  - psychopomp_read_book
+  - psychopomp_seal_letter
+  - psychopomp_status
+  - psychopomp_write_page
+provides_hooks:
+  - pre_gateway_dispatch
+  - pre_llm_call
 config_schema:
   owner_name:
     type: str

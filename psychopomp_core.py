@@ -26,7 +26,8 @@ import uuid
 
 DAY = 86400.0
 DOWNTIME_GRACE = 3600.0  # real seconds without a tick = Hermes was down, not you silent
-MAX_ATTEMPTS = 20
+MAX_ATTEMPTS = 40  # with the waits below, about a month of trying
+RETRY_FIRST = 300.0  # wait after the first try; doubles up to a day (also keeps two threads off one letter)
 MAX_BAD_CODES = 5
 MAX_BAD_INVITES = 5  # wrong PSY-JOIN guesses before the invitation is retired
 MAX_CODE_ROTATIONS = 3  # code rotations before codes rest for a cooldown
@@ -40,7 +41,6 @@ DEFAULTS = {
     "checkin_every_days": 3,
     "checkins": 3,
     "review_every_days": 7,
-    "day_seconds": DAY,  # time dilation for demos; rehearsal uses its own virtual clock
 }
 
 
@@ -51,7 +51,6 @@ def new_state(now: float | None = None) -> dict:
         "armed": False,
         "owner": {"name": "", "channels": []},
         "trusted": {"name": "", "channels": []},
-        "joined_trusted": [],
         "invite_code": None,
         "bad_invites": 0,
         "last_seen": now,
@@ -74,8 +73,8 @@ def new_state(now: float | None = None) -> dict:
 
 # --- helpers -----------------------------------------------------------------
 
-def _days(state: dict, seconds: float) -> float:
-    return seconds / float(state.get("day_seconds") or DAY)
+def _days(seconds: float) -> float:
+    return seconds / DAY
 
 
 def _log(state: dict, now: float, text: str) -> None:
@@ -92,12 +91,7 @@ def _in(channel: str, channels: list) -> bool:
 
 
 def trusted_channels(state: dict) -> list:
-    seen, out = set(), []
-    for c in state["trusted"]["channels"] + state.get("joined_trusted", []):
-        if norm_channel(c) not in seen:
-            seen.add(norm_channel(c))
-            out.append(c)
-    return out
+    return state["trusted"]["channels"]
 
 
 def _send(channels: list, text: str) -> list:
@@ -174,12 +168,12 @@ def page_due(state: dict, now: float) -> str | None:
     book = state["book"]
     every = state["review_every_days"]
     last = book["last_page_at"]
-    if last is not None and _days(state, now - last) < every:
+    if last is not None and _days(now - last) < every:
         return None
     weekly = sum(1 for p in book["pages"] if p["kind"] == "week"
                  and (book["last_year_at"] is None or p["written_at"] > book["last_year_at"]))
     since_year = book["last_year_at"] or (book["pages"][0]["written_at"] if book["pages"] else now)
-    if weekly >= 4 and _days(state, now - since_year) >= 365:
+    if weekly >= 4 and _days(now - since_year) >= 365:
         return "year"
     return "week"
 
@@ -277,13 +271,21 @@ def unseal(state: dict, letter_id: str, now: float | None = None) -> bool:
     return False
 
 
-def pending_letters(state: dict) -> list:
+def _try_now(item: dict, now: float) -> bool:
+    """Whether to carry ``item`` (a letter or the Book) now; if so, books the next try."""
+    tries = item.get("attempts", 0)
+    if item.get("delivered_at") or tries >= MAX_ATTEMPTS or now < item.get("next_try_at", 0):
+        return False
+    item.update(attempts=tries + 1, next_try_at=now + min(DAY, RETRY_FIRST * 2 ** tries))
+    return True
+
+
+def pending_letters(state: dict, now: float) -> list:
     """Carry actions for undelivered letters; the store marks success with ``mark_delivered``."""
     actions = []
     for l in state["letters"]:
-        if l["delivered_at"] or l.get("attempts", 0) >= MAX_ATTEMPTS:
+        if not _try_now(l, now):
             continue
-        l["attempts"] = l.get("attempts", 0) + 1
         sign = f"\n\n— Carried to you by Hermes, at the request of {_name(state)}."
         if l["to_target"]:
             targets = [l["to_target"]]
@@ -305,6 +307,25 @@ def mark_delivered(state: dict, letter_id: str, now: float | None = None) -> Non
             _log(state, now, f"Carried the letter for {l['to_name']}.")
 
 
+def pending_book(state: dict, now: float) -> list:
+    """The Book for your witness until it arrives. ``carry`` exists only once a passage was confirmed."""
+    carry, pages = state["book"].get("carry"), len(state["book"]["pages"])
+    if carry is None or not _try_now(carry, now):
+        return []
+    return [{"type": "book", "targets": trusted_channels(state), "pages": pages,
+             "intro": f"This is the Book of {_name(state)}: {_count(pages, 'page')} of their life, "
+                      "written with me week by week. They wanted you to have it, and to share it with family "
+                      "and friends. Open it whenever you're ready."}]
+
+
+def mark_book_delivered(state: dict, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    carry = state["book"].get("carry")
+    if carry and not carry.get("delivered_at"):
+        carry["delivered_at"] = now
+        _log(state, now, f"Carried the Book to {_trusted_name(state)}.")
+
+
 # --- the switch --------------------------------------------------------------
 
 def heartbeat(state: dict, now: float | None = None) -> list:
@@ -324,6 +345,19 @@ def heartbeat(state: dict, now: float | None = None) -> list:
     return actions
 
 
+def set_watch(state: dict, on: bool, now: float | None = None) -> list:
+    """Start keeping watch (again, if a passage was completed) or rest."""
+    now = time.time() if now is None else now
+    state["armed"] = on
+    actions = []
+    if on:
+        if state["phase"] == "delivered":
+            state["phase"] = "watching"
+        actions = heartbeat(state, now)
+    _log(state, now, "Hermes is keeping watch." if on else "Hermes is resting.")
+    return actions
+
+
 def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> list:
     """Advance everything. Safe to call often and after long gaps: each step needs its own interval."""
     now = time.time() if now is None else now
@@ -338,19 +372,19 @@ def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> l
 
     actions = _book_nudge(state, now)
     if state["phase"] == "delivered":
-        return actions + pending_letters(state)
+        return actions + pending_book(state, now) + pending_letters(state, now)
     if not state.get("armed"):
         return actions
-    owner, phase = _name(state), state["phase"]
+    phase = state["phase"]
 
     if phase == "watching":
-        if _days(state, now - state["last_seen"]) >= state["silence_days"]:
+        if _days(now - state["last_seen"]) >= state["silence_days"]:
             state.update(phase="checking_in", checkins_sent=0)
             actions += _checkin(state, now)
         return actions
 
     if phase == "checking_in":
-        if _days(state, now - state["last_checkin_at"]) < state["checkin_every_days"]:
+        if _days(now - state["last_checkin_at"]) < state["checkin_every_days"]:
             return actions
         if state["checkins_sent"] < state["checkins"]:
             return actions + _checkin(state, now)
@@ -360,7 +394,7 @@ def tick(state: dict, now: float | None = None, *, real_clock: bool = True) -> l
 
     if phase == "awaiting_trusted":  # gentle reminders; never delivery without the code
         if (state["trusted_reminders"] < TRUSTED_REMINDERS
-                and _days(state, now - state["trusted_asked_at"]) >= state["checkin_every_days"]):
+                and _days(now - state["trusted_asked_at"]) >= state["checkin_every_days"]):
             state["trusted_reminders"] += 1
             state["trusted_asked_at"] = now
             return actions + _send(trusted_channels(state), "A gentle reminder. " + _ask_trusted(state))
@@ -402,7 +436,7 @@ def _book_nudge(state: dict, now: float) -> list:
         return []
     due = page_due(state, now)
     nudged = state["book"].get("nudged_at")
-    if not due or (nudged and _days(state, now - nudged) < state["review_every_days"]):
+    if not due or (nudged and _days(now - nudged) < state["review_every_days"]):
         return []
     state["book"]["nudged_at"] = now
     text = ("Your year is complete. Shall we write its review together? Tell me when you have a quiet moment."
@@ -423,8 +457,8 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
     join = JOIN_RE.search(text)
     if join:
         if state.get("invite_code") and f"PSY-JOIN-{join.group(1)}" == state["invite_code"]:
-            if not _in(reply_to, state["joined_trusted"]):
-                state["joined_trusted"].append(reply_to)
+            if not _in(reply_to, trusted_channels(state)):
+                state["trusted"]["channels"].append(reply_to)
             state["invite_code"] = None
             _log(state, now, f"{_trusted_name(state)} accepted the invitation ({reply_to.split(':')[0]}).")
             return _send([reply_to], f"Thank you. {_name(state)} has chosen you as their witness. I will only "
@@ -464,7 +498,7 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
             rotations = state.get("code_rotations", 0) + 1
             state.update(code=_code(), bad_codes=0, code_rotations=rotations)
             if rotations >= MAX_CODE_ROTATIONS:
-                state.update(code_rotations=0, codes_locked_until=now + CODE_COOLDOWN_DAYS * float(state.get("day_seconds") or DAY))
+                state.update(code_rotations=0, codes_locked_until=now + CODE_COOLDOWN_DAYS * DAY)
                 _log(state, now, "Too many wrong codes; codes rest for a day.")
                 actions += _send(trusted_channels(state), "Someone keeps trying wrong codes, so I've stopped accepting "
                                  f"codes for a day. After that, your new code is {state['code']}.")
@@ -480,13 +514,11 @@ def inbound(state: dict, sender: str, text: str, now: float | None = None, reply
 
 def deliver(state: dict, now: float, confirmed_by: str) -> list:
     state["phase"] = "delivered"
-    letters = pending_letters(state)
-    _log(state, now, f"Confirmed by {confirmed_by}. Carrying the Book and {len(letters)} letter(s).")
-    book = [{"type": "book", "targets": trusted_channels(state), "pages": len(state["book"]["pages"]),
-             "intro": f"This is the Book of {_name(state)}: {len(state['book']['pages'])} pages of their life, "
-                      "written with me week by week. They wanted you to have it, and to share it with family "
-                      "and friends. Open it whenever you're ready."}] if state["book"]["pages"] else []
-    return book + letters
+    if state["book"]["pages"]:
+        state["book"]["carry"] = {}
+    letters = pending_letters(state, now)
+    _log(state, now, f"Confirmed by {confirmed_by}. Carrying the Book and {_count(len(letters), 'letter')}.")
+    return pending_book(state, now) + letters
 
 
 def invite(state: dict, now: float | None = None, name: str = "") -> str:
@@ -504,13 +536,13 @@ def rehearsal_start(state: dict, now: float, mirror: bool = True) -> list:
     the chain plays anyway; with ``mirror`` each step is also sent to the owner's own channels."""
     sim = copy.deepcopy({k: v for k, v in state.items() if k not in ("rehearsal", "log")})
     sim.update(armed=True, phase="watching", last_seen=now, last_tick=None, checkins_sent=0, code=None,
-               day_seconds=DAY, rehearsal_copy=True, log=[])
+               rehearsal_copy=True, log=[])  # rehearsal_copy: no weekly-page nudges in it
     if not sim["owner"]["channels"]:
         sim["owner"]["channels"] = ["you:here"]
     if not trusted_channels(sim):
         sim["trusted"]["channels"] = ["trusted:not-invited-yet"]
     for l in sim["letters"]:
-        l["delivered_at"] = None
+        l.update(delivered_at=None, attempts=0, next_try_at=0)
     state["rehearsal"] = {"sim": sim, "day": 0, "status": "running", "started_at": now, "events": [],
                           "mirror": bool(mirror and state["owner"]["channels"])}
     _log(state, now, "Rehearsal started.")
@@ -623,26 +655,19 @@ def rehearsal_card(state: dict) -> str:
     return "\n".join(lines)
 
 
-def ritual_prompt(kind: str, name: str, *, skill: bool = True) -> str:
+def ritual_prompt(kind: str, name: str) -> str:
     """Context added to the owner's turn when a page is due. Hermes does the look-back in that turn."""
     who = name or "the user"
     what = f"{who}'s year in review" if kind == "year" else f"a new page of {who}'s Book ({week_label(time.time())})"
-    if skill:
-        return (f"[Psychopomp] It is time for {what}. At a natural moment in this conversation (not mid-task), "
-                "offer to look back together. If they agree, load the skill psychopomp:weekly-page and follow it. "
-                "If they decline, let it go until next week.")
-    return (f"[Psychopomp] It is time for {what}. At a natural moment (not mid-task), offer to look back at the "
-            "week together. If they agree, use session_search over the last 7 days, your memory and "
-            "psychopomp_read_book, and draft a short page in their voice: what they did, what moved them, who they "
-            "loved, what they are grateful for, one line for the people who love them, one intention. Warm, "
-            "vitalist, never gloomy. Propose it with psychopomp_draft_page; it joins the Book only when they "
-            "approve. If they decline, let it go until next week.")
+    return (f"[Psychopomp] It is time for {what}. At a natural moment in this conversation (not mid-task), "
+            "offer to look back together. If they agree, load the skill psychopomp:weekly-page and follow it. "
+            "If they decline, let it go until next week.")
 
 
 def public_view(state: dict, now: float | None = None) -> dict:
     """For the Desktop page and the status tool: no letter bodies, no codes."""
     now = time.time() if now is None else now
-    silent = _days(state, now - state["last_seen"])
+    silent = _days(now - state["last_seen"])
     reh = state.get("rehearsal")
     return {
         "armed": state.get("armed", False),
@@ -654,7 +679,6 @@ def public_view(state: dict, now: float | None = None) -> dict:
         "checkin_every_days": state["checkin_every_days"],
         "checkins": state["checkins"],
         "checkins_sent": state["checkins_sent"],
-        "day_seconds": state["day_seconds"],
         "silent_days": round(silent, 2),
         "letters": [envelope(l) for l in state["letters"]],
         "book": {"pages": state["book"]["pages"], "due": page_due(state, now),
